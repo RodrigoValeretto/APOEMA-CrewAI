@@ -558,6 +558,125 @@ def get_analysis_results(
         raise DatabaseError(f"Failed to get analysis results: {str(e)}")
 
 
+def get_assessment_task_cache(
+    converted_form_id: int, model: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Return the cached task-1/task-2 results for a converted form, or None.
+
+    The cache is keyed by ``(converted_form_id, model)`` — the form's
+    ``analysis_files.id`` plus the LLM that produced the pair — because tasks 1-2
+    depend only on the assessment (every analysis sharing the form can reuse the
+    pair) but two models can extract different structures from the same form.
+    ``model=None`` matches a model-agnostic row (``''``).
+
+    Raises:
+        DatabaseError: If database operation fails
+    """
+    try:
+        with get_connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(
+                    """
+                    SELECT id, converted_form_id, model, task_1_result,
+                           task_2_result, created_at, updated_at
+                    FROM assessment_task_cache
+                    WHERE converted_form_id = %s AND model = %s
+                    """,
+                    (converted_form_id, model or ""),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+    except psycopg.Error as e:
+        raise DatabaseError(f"Failed to get assessment task cache: {str(e)}")
+
+
+def save_assessment_task_cache(
+    converted_form_id: int,
+    task_1_result: str,
+    task_2_result: str,
+    model: Optional[str] = None,
+) -> int:
+    """Upsert the cached task-1/task-2 results for a converted form.
+
+    Re-running tasks 1-2 for a changed assessment (or a fixed prompt) must
+    overwrite the stale pair, so this is an upsert keyed by
+    ``(converted_form_id, model)`` (same semantics as ``save_analysis_result``'s
+    delete-then-insert).
+
+    Returns:
+        cache row id
+
+    Raises:
+        DatabaseError: If database operation fails
+    """
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM assessment_task_cache "
+                    "WHERE converted_form_id = %s AND model = %s",
+                    (converted_form_id, model or ""),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO assessment_task_cache
+                        (converted_form_id, model, task_1_result, task_2_result,
+                         created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (
+                        converted_form_id,
+                        model or "",
+                        task_1_result,
+                        task_2_result,
+                        datetime.now(),
+                        datetime.now(),
+                    ),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                return row[0]
+    except psycopg.Error as e:
+        raise DatabaseError(f"Failed to save assessment task cache: {str(e)}")
+
+
+def delete_assessment_task_cache(
+    converted_form_id: int, model: Optional[str] = None
+) -> int:
+    """Delete the cached task-1/task-2 pair for a converted form (and model).
+
+    Used by the cache-invalidation endpoint. ``model=None`` deletes every model's
+    entry for the form (a re-extraction after a prompt/corpus fix must clear all
+    of them, or one model's stale pair survives).
+
+    Returns:
+        Number of rows deleted
+
+    Raises:
+        DatabaseError: If database operation fails
+    """
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                if model is None:
+                    cur.execute(
+                        "DELETE FROM assessment_task_cache WHERE converted_form_id = %s",
+                        (converted_form_id,),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM assessment_task_cache "
+                        "WHERE converted_form_id = %s AND model = %s",
+                        (converted_form_id, model),
+                    )
+                deleted = cur.rowcount
+                conn.commit()
+                return deleted
+    except psycopg.Error as e:
+        raise DatabaseError(f"Failed to delete assessment task cache: {str(e)}")
+
+
 def delete_analysis(analysis_id: int) -> None:
     """
     Delete an analysis and its results (cascade)

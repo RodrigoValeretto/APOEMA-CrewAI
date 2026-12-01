@@ -256,12 +256,17 @@ def create_agents(llm, knowledge_sources=None, knowledge_collection=None):
     )
 
 
-def create_tasks(output_prefix, agents, input_files, image_description="", important_programs=None):
+def create_tasks(output_prefix, agents, input_files, image_description="", important_programs=None, corpus_name=None, quadrennium=None):
     """Create and return all tasks with their required input files.
 
     `image_description` is a pre-computed visual description of the plot image,
     used only as the Ollama fallback (injected into task 7's prompt); hosted
     models receive the image natively via `input_files`.
+
+    `corpus_name` / `quadrennium` are the deterministic CAPES area name and
+    quadrennium from the corpus (DB), injected into task 1's prompt as the
+    source of truth for `area_conhecimento`/`quadrienio` — the small local
+    models hallucinate the area when they must deduce it from OCR'd text.
 
     Only task 7's prompt contains a {plot_data} placeholder; the CSV text is
     interpolated here because text-only fallback models (ollama) receive no
@@ -312,8 +317,11 @@ def create_tasks(output_prefix, agents, input_files, image_description="", impor
 
     # Task 1: Data Analysis
     task1_config = load_task_prompt("task1_analyze")
+    task1_desc = task1_config["description"].replace(
+        "{area_conhecimento}", corpus_name or ""
+    ).replace("{quadrienio}", quadrennium or "")
     task1 = Task(
-        description=task1_config["description"],
+        description=task1_desc,
         agent=data_reader,
         expected_output=task1_config["expected_output"],
         input_files={"assessment_data": input_files.get("assessment_data")},

@@ -1875,4 +1875,37 @@ async def list_areas_endpoint():
         )
 
 
+@app.delete(
+    "/api/assessment-task-cache/{converted_form_id}",
+    tags=["AssessmentTaskCache"],
+)
+async def delete_assessment_task_cache_endpoint(
+    converted_form_id: int,
+    model: Optional[str] = Query(None, description="Optional model to scope the invalidation; omit to clear every model's entry for the form"),
+):
+    """
+    Invalidate the cached task-1/task-2 results for a converted form.
+
+    Tasks 1-2 are cached per (converted_form_id, model) so every analysis that
+    shares the same form reuses the pair. After re-extracting the assessment
+    (a prompt fix, a corpus rename, a re-conversion), call this to drop the
+    stale pair so the next analysis re-computes tasks 1-2 from scratch and
+    re-populates the cache.
+
+    ``model`` scopes the delete to one model; omitting it clears every model's
+    entry for the form (a single-form re-extraction must not leave another
+    model's stale pair behind).
+    """
+    try:
+        deleted = await asyncio.to_thread(
+            database.delete_assessment_task_cache, converted_form_id, model
+        )
+        return {"converted_form_id": converted_form_id, "model": model, "deleted": deleted}
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e),
+        )
+
+
 # Exception handlers setup happens automatically when app is defined
