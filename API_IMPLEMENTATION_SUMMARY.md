@@ -7,7 +7,7 @@ Implementação completa de uma API FastAPI integrada com CrewAI, Dramatiq e Pos
 **Linhas de código adicionadas:** ~3.500+
 **Arquivos criados:** 15
 **Arquivos modificados:** 4
-**Total de endpoints:** 25
+**Total de endpoints:** 30
 
 ---
 
@@ -193,10 +193,18 @@ Cliente faz polling:
 
 ## 🔌 Endpoints API
 
+> Todos os exemplos assumem a API rodando em `http://localhost:8000`. Substitua os
+> valores entre `<...>` pelos reais. Em produção (Docker), a base é a mesma se você
+> mapeou a porta 8000 do container `app`.
+
 ### Health Check
 - **GET /health**
   - Response: `{"status": "ok", "services": {...}, "timestamp": "..."}`
   - Verifica database, rabbitmq
+
+```bash
+curl http://localhost:8000/health
+```
 
 ### Analysis Management
 - **POST /api/analysis**
@@ -214,10 +222,79 @@ Cliente faz polling:
   - Response: `{id, type, status, created_at, corpus_id, report_reference}` (201 Created)
   - Cria analysis no BD, envia Dramatiq task
 
+```bash
+# Workflow "basic" — só a ficha (tasks 1-2), via caminho no container
+curl -X POST http://localhost:8000/api/analysis \
+  -H "Content-Type: application/json" \
+  -d '{
+    "assessment_file": "/app/input/cc_assessment_data.json",
+    "model": "ollama"
+  }'
+
+# Workflow "pdf" — ficha + relatório PDF (tasks 1-6)
+curl -X POST http://localhost:8000/api/analysis \
+  -H "Content-Type: application/json" \
+  -d '{
+    "assessment_file": "/app/input/cc_assessment_data.json",
+    "pdf_path": "/app/input/cc_report.pdf",
+    "model": "gemini"
+  }'
+
+# Workflow "png_csv" — ficha + gráfico PNG + CSV (tasks 1-2 + 7-9), com programas destacados
+curl -X POST http://localhost:8000/api/analysis \
+  -H "Content-Type: application/json" \
+  -d '{
+    "assessment_file": "/app/input/cc_assessment_data.json",
+    "png_path": "/app/input/media-docentes.png",
+    "csv_path": "/app/input/media-docentes.csv",
+    "model": "ollama",
+    "important_programs": ["UFBA-A-5-CC", "UFPA-A-5-CC"],
+    "report_reference": "relatorio-2025-cc"
+  }'
+
+# Por ID de arquivo já enviado (POST /api/files/...)
+curl -X POST http://localhost:8000/api/analysis \
+  -H "Content-Type: application/json" \
+  -d '{"assessment_file_id": 1, "png_file_id": 2, "csv_file_id": 3, "model": "ollama"}'
+
+# Por URL (a API baixa o arquivo antes de analisar)
+curl -X POST http://localhost:8000/api/analysis \
+  -H "Content-Type: application/json" \
+  -d '{"assessment_file_url": "https://exemplo.com/ficha.json", "model": "ollama"}'
+
+# Por corpus — usa a ficha convertida do corpus 3 como assessment
+curl -X POST http://localhost:8000/api/analysis \
+  -H "Content-Type: application/json" \
+  -d '{"corpus_id": 3, "png_path": "/app/input/grafico.png", "csv_path": "/app/input/grafico.csv", "model": "ollama"}'
+
+# Por chave textual da área (slug) — equivalente ao corpus_id
+curl -X POST http://localhost:8000/api/analysis \
+  -H "Content-Type: application/json" \
+  -d '{"corpus_key": "computacao", "png_path": "/app/input/grafico.png", "csv_path": "/app/input/grafico.csv", "model": "ollama"}'
+```
+
+- **POST /api/analysis/{analysis_id}/retry**
+  - Re-enfileira uma análise `failed` (só aceita `failed`). Reusa o mesmo
+    `analysis_id`/`output_prefix`, então o Flow retoma do último checkpoint em vez
+    de recomeçar. Os inputs são reconstruídos de `analysis_file_mapping`.
+  - Response: `AnalysisResponse` (status `processing`)
+
+```bash
+curl -X POST http://localhost:8000/api/analysis/42/retry
+```
+
 - **GET /api/analysis**
   - Query: `skip=0, limit=10, type=pdf, status=completed`
   - Response: `{total, skip, limit, items[...]}`
   - Paginado, filtrado, ordenado por created_at DESC
+
+```bash
+# Listar as 10 primeiras
+curl "http://localhost:8000/api/analysis?skip=0&limit=10"
+
+# Filtrar por tipo e status
+curl "http://localhost:8000/api/analysis?type=png_csv&status=completed&limit=25"
+```
 
 - **GET /api/analysis/{analysis_id}**
   - Response: `{id, type, status, created_at, updated_at, corpus_id, report_reference, results[...], progress{...}}`
@@ -226,14 +303,30 @@ Cliente faz polling:
     objeto JSON vêm parseados em `result_json` (com `result` = null); os demais
     mantêm o texto bruto em `result` (com `result_json` = null).
 
+```bash
+curl http://localhost:8000/api/analysis/42
+```
+
 - **GET /api/analysis/{analysis_id}/results**
   - Query: `task_name=task_1_data_analysis` (opcional)
   - Response: `{analysis_id, results[...]}` — cada item com `result`/`result_json`
   - Lista apenas os resultados de tasks
 
+```bash
+# Todos os resultados
+curl http://localhost:8000/api/analysis/42/results
+
+# Só uma task
+curl "http://localhost:8000/api/analysis/42/results?task_name=task_1_data_analysis"
+```
+
 - **DELETE /api/analysis/{analysis_id}**
   - Response: `{message: "Analysis deleted successfully", id: 42}`
   - Hard delete (cascata deleta results)
+
+```bash
+curl -X DELETE http://localhost:8000/api/analysis/42
+```
 
 ### Reports (agregação de análises por relatório)
 - **GET /api/reports/{report_reference}**
@@ -246,6 +339,11 @@ Cliente faz polling:
     inputs). Ordenado por ordem de criação (`id`).
   - Retorna `{total: 0, analyses: []}` (não 404) quando nenhuma análise casa com a
     referência — um relatório recém-criado simplesmente ainda não tem análises.
+
+```bash
+curl http://localhost:8000/api/reports/relatorio-2025-cc
+```
+
 - **POST /api/reports/ingest**
   - Request: `{report_id, model?, important_programs?}`
   - Response: `{report_id, report_reference, area, corpus_key, total_charts,
@@ -258,6 +356,13 @@ Cliente faz polling:
     `png_csv` — todas agrupadas sob `report_reference` = id do relatório.
     **Idempotente**: re-ingerir o mesmo id pula gráficos que já têm análise sob
     aquela referência.
+
+```bash
+curl -X POST http://localhost:8000/api/reports/ingest \
+  -H "Content-Type: application/json" \
+  -d '{"report_id": "b4c319228b363dc55611ca3e78cb1f8a", "model": "ollama"}'
+```
+
 - **POST /api/reports/ingest-batch**
   - Request: `{reports_list: [id, ...], model?, important_programs?}`
   - Response: `{total, items: [{report_id, status: "queued"}]}` (202 Accepted)
@@ -268,6 +373,15 @@ Cliente faz polling:
     id). Um relatório que falha a resolução (ex. área sem ficha ingerida) é
     registrado e pulado sem abortar os demais. Acompanhe o progresso pelo log do
     worker (`[Reports] ...`) e agregação `GET /api/reports/{id}`.
+
+```bash
+curl -X POST http://localhost:8000/api/reports/ingest-batch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "reports_list": ["b4c319228b363dc55611ca3e78cb1f8a", "7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a"],
+    "model": "ollama"
+  }'
+```
 
 ### Report reprocess (re-ingestão destrutiva ou parcial)
 - **POST /api/reports/{report_id}/reprocess**
@@ -281,6 +395,19 @@ Cliente faz polling:
     recriados como `pending`. Resposta `ReportIngestResponse` (a mesma do
     ingest) em ambos os modos. Usar quando um lote teve falhas pontuais e não
     se quer refazer o que já deu certo.
+
+```bash
+# Reprocessar tudo do relatório
+curl -X POST http://localhost:8000/api/reports/b4c319228b363dc55611ca3e78cb1f8a/reprocess \
+  -H "Content-Type: application/json" \
+  -d '{"model": "ollama"}'
+
+# Reprocessar só o que não completou
+curl -X POST http://localhost:8000/api/reports/b4c319228b363dc55611ca3e78cb1f8a/reprocess \
+  -H "Content-Type: application/json" \
+  -d '{"model": "ollama", "partial": true}'
+```
+
 - **POST /api/reports/reprocess-batch**
   - Request: `{reports_list: [id, ...], model?, important_programs?, partial?}`
   - Response: `{total, items: [{report_id, status: "queued"}]}` (202 Accepted)
@@ -288,12 +415,40 @@ Cliente faz polling:
     é reprocessado (full ou partial, conforme `partial`) um por vez em ordem; um
     que falha é registrado (`status: error`) e pulado sem abortar os demais.
 
+```bash
+curl -X POST http://localhost:8000/api/reports/reprocess-batch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "reports_list": ["b4c319228b363dc55611ca3e78cb1f8a", "7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a"],
+    "model": "ollama",
+    "partial": true
+  }'
+```
+
+- **POST /api/reports/status**
+  - Request: `{reports_list: [id, ...]}`
+  - Response: `{items: [{report_id, total, completed, failed, pending, processing,
+    completion_pct, needs_reprocess}]}`
+  - Progresso de conclusão por relatório. `needs_reprocess` é `true` quando há ao
+    menos uma análise `failed`.
+
+```bash
+curl -X POST http://localhost:8000/api/reports/status \
+  -H "Content-Type: application/json" \
+  -d '{"reports_list": ["b4c319228b363dc55611ca3e78cb1f8a"]}'
+```
+
 ### Zombie cleanup (recuperação automática de análises presas)
 - **POST /api/analysis/{analysis_id}/zombie-kill**
   - Response: `{killed: true|false, analysis_id, ...}`
   - Marca uma análise presa em `processing`/`queued` como `failed` e purga as filas
     RabbitMQ (`default`, `default.DQ`, `default.XQ`) — o re-envio da mensagem órfã
     ressuscitaria a análise de volta para `processing`.
+
+```bash
+curl -X POST http://localhost:8000/api/analysis/42/zombie-kill
+```
+
 - **POST /api/zombies/cleanup?older_than_seconds=1800**
   - Response: resumo das análises mortas + nº de mensagens purgadas
   - Mata TODAS as análises presas há mais que `older_than_seconds`. Um **watchdog**
@@ -301,26 +456,56 @@ Cliente faz polling:
     `ZOMBIE_WATCHDOG_INTERVAL` (default 1800 s; `0` desativa) para linhas presas há
     mais de `ZOMBIE_WATCHDOG_THRESHOLD` (default 1800 s). `failed` não bloqueia a
     fila; `processing`/`queued` bloqueiam — ver `zombie_kill.py`.
+
+```bash
+# Usar o default (1800s)
+curl -X POST http://localhost:8000/api/zombies/cleanup
+
+# Limiar customizado (mínimo 60s)
+curl -X POST "http://localhost:8000/api/zombies/cleanup?older_than_seconds=600"
+```
+
 - **POST /api/analysis/repair-orphans?max_count=N** (opcional)
   - Reenfileira análises `pending` órfãs (mensagem RabbitMQ perdida por purge) em
     ordem FIFO, reconstruindo os inputs de `analysis_file_mapping`. Idempotente: o
     run actor derruba mensagens duplicadas. O watchdog também repara sozinho
     quando detecta deadlock (`pending>0` e `processing=0`).
+
+```bash
+# Reparar todas as órfãs
+curl -X POST http://localhost:8000/api/analysis/repair-orphans
+
+# Limitar a N re-enfileiramentos
+curl -X POST "http://localhost:8000/api/analysis/repair-orphans?max_count=50"
+```
+
 - **POST /api/analysis/cancel-pending**
   - Response: `{cancelled: N, purged_messages: N}`
   - Limpa a fila **sem rodar**: marca toda `pending` como `cancelled` (status
     terminal que o gate ignora e o run actor derruba) e purga as filas. Usar
     quando um backlog foi enfileirado por engano e não deve ser processado.
 
+```bash
+curl -X POST http://localhost:8000/api/analysis/cancel-pending
+```
+
 ### Assessment task cache (invalidação)
 - **DELETE /api/assessment-task-cache/{converted_form_id}?model=**
-  - Invalida o cache das tasks 1-2 de uma ficha convertida (branch
-    `fix-flow-task-context`, V13). `model` opcional escopa a um modelo; omitido,
-    apaga todos os modelos da ficha. Response: `{converted_form_id, model, deleted}`.
+  - Invalida o cache das tasks 1-2 de uma ficha convertida (V13). `model`
+    opcional escopa a um modelo; omitido, apaga todos os modelos da ficha.
+    Response: `{converted_form_id, model, deleted}`.
   - O cache reusa o par task1+task2 entre análises que compartilham a mesma ficha
     (um relatório de ~50 gráficos paga a extração+sumarização uma vez só); usar
     este endpoint após re-extrair a ficha (fix de prompt, rename de corpus,
     re-conversão) para forçar re-computação.
+
+```bash
+# Invalidar só o par do modelo ollama para a ficha 214
+curl -X DELETE "http://localhost:8000/api/assessment-task-cache/214?model=ollama"
+
+# Invalidar a ficha 214 inteira (todos os modelos)
+curl -X DELETE http://localhost:8000/api/assessment-task-cache/214
+```
 
 ### File Management
 - **POST /api/files/assessment**
@@ -331,26 +516,116 @@ Cliente faz polling:
   - Query: `analysis_id` (opcional)
   - Response: `{id, filename, file_type, size, created_at}` (201 Created)
 
+```bash
+# Upload de ficha (JSON)
+curl -X POST http://localhost:8000/api/files/assessment \
+  -F "file=@cc_assessment_data.json"
+
+# Upload de PDF
+curl -X POST http://localhost:8000/api/files/pdf \
+  -F "file=@cc_report.pdf"
+
+# Upload de PNG
+curl -X POST http://localhost:8000/api/files/png \
+  -F "file=@media-docentes.png"
+
+# Upload de CSV
+curl -X POST http://localhost:8000/api/files/csv \
+  -F "file=@media-docentes.csv"
+
+# Associando a uma análise existente (opcional)
+curl -X POST "http://localhost:8000/api/files/csv?analysis_id=42" \
+  -F "file=@media-docentes.csv"
+```
+
+- **POST /api/files/download-from-url**
+  - Request: `{url, file_type}` — baixa o arquivo da URL e salva com o tipo dado.
+  - Response: `FileUploadResponse` (201 Created)
+
+```bash
+curl -X POST http://localhost:8000/api/files/download-from-url \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://exemplo.com/grafico.png", "file_type": "png"}'
+```
+
+- **POST /api/files/exists**
+  - Request: `{url}` — verifica se já existe um arquivo baixado daquela URL.
+  - Response: `{exists, file_id?, filename?, created_at?}`
+
+```bash
+curl -X POST http://localhost:8000/api/files/exists \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://exemplo.com/grafico.png"}'
+```
+
 - **DELETE /api/files/{file_id}**
   - Response: `{message, id}`
   - Deleta arquivo do disco e registro do BD
 
+```bash
+curl -X DELETE http://localhost:8000/api/files/1
+```
+
 ### Corpora (conversão de documentos PDF/XLSX → JSON)
-- **POST /api/corpora** — body `{nome, quadrennium?}` → cria corpus da área
+- **POST /api/corpora** — body `{name, quadrennium?}` → cria corpus da área
   (slug gerado via NFKD, ex. "ciência da computação" → `ciencia_da_computacao`)
+
+```bash
+curl -X POST http://localhost:8000/api/corpora \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Ciência da Computação", "quadrennium": "2025-2028"}'
+```
+
 - **GET /api/corpora** / **GET /api/corpora/{id}** — lista com contagem
   de documentos (total/completed)
+
+```bash
+# Listar todos
+curl http://localhost:8000/api/corpora
+
+# Um corpus específico
+curl http://localhost:8000/api/corpora/3
+```
+
 - **POST /api/corpora/{id}/documents** — multipart `file` + form `kind`
-  (`form`→.pdf; `anexo|adendo`→.pdf/.xlsx); salva o upload, registra documento
+  (`form`→.pdf; `attachment|addendum`→.pdf/.xlsx); salva o upload, registra documento
   (status `pending`) e enfileira a conversão na fila `conversion`
   (Dramatiq, `converter_worker`) → Response (201) com status do documento
+
+```bash
+# Ficha (form) em PDF
+curl -X POST http://localhost:8000/api/corpora/3/documents \
+  -F "file=@COMPUTACAO_FICHA_2025_2028.pdf" \
+  -F "kind=form"
+
+# Anexo (attachment) em PDF/XLSX
+curl -X POST http://localhost:8000/api/corpora/3/documents \
+  -F "file=@anexo.xlsx" \
+  -F "kind=attachment"
+```
+
 - **GET /api/corpora/{id}/documents** — lista documentos + estado da
   conversão (`pending|processing|completed|failed`, com `error`)
+
+```bash
+curl http://localhost:8000/api/corpora/3/documents
+```
+
 - **GET /api/corpora/{id}/documents/{document_id}** — um documento
+
+```bash
+curl http://localhost:8000/api/corpora/3/documents/7
+```
+
 - **GET /api/corpora/{id}/documents/{document_id}/content** — baixa o JSON
   convertido (404 se o documento não pertence ao corpus; 409 se não convertido)
+
+```bash
+curl http://localhost:8000/api/corpora/3/documents/7/content
+```
+
 - Conversão concluída grava `uploads/converted/doc_{id}.json` e registra em
-  `analysis_files` com `file_type='assessment'` (ficha) ou `'anexo'` (anexo/adendo)
+  `analysis_files` com `file_type='assessment'` (ficha) ou `'attachment'` (anexo/adendo)
 
 ### Fichas (ingestão do Google Drive + de-para)
 - **POST /api/areas/ingest** — re-roda a ingestão da pasta pública do Drive
@@ -361,12 +636,21 @@ Cliente faz polling:
   `{total, downloaded, new_documents, reenqueued, skipped, errors}`. A ingestão também
   roda automaticamente na subida do app (hook no `lifespan`, gated por
   `DRIVE_AUTO_INGEST=true`).
+
+```bash
+curl -X POST http://localhost:8000/api/areas/ingest
+```
+
 - **GET /api/areas** — de-para de todas as áreas: cruza o catálogo estático
   (`api/areas_catalog.py`: código de filename → nome oficial CAPES → chave) com o
   estado do banco. Cada item:
   `{codigo, nome, chave, corpus_id, document_id, converted_file_id, status,
   quadrennium, drive_file_id}`. Áreas ainda não ingeridas vêm com ids/status `null`
   (funciona como painel do que falta ingerir).
+
+```bash
+curl http://localhost:8000/api/areas
+```
 
 ---
 
@@ -651,7 +935,7 @@ T=35.5s: Client GET /api/analysis/42
 ## ✨ Recursos Implementados
 
 ✅ **Core API**
-- [x] 25 endpoints HTTP RESTful (análises + arquivos + corpora + relatórios + zombie cleanup)
+- [x] 30 endpoints HTTP RESTful (análises + arquivos + corpora + relatórios + zombie cleanup + cache)
 - [x] Validação de entrada robusta
 - [x] Error handling estruturado
 - [x] CORS middleware
