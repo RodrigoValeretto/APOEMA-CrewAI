@@ -13,6 +13,7 @@ from apoema_agent import (
     create_tasks,
 )
 from crewai.knowledge.source.json_knowledge_source import JSONKnowledgeSource
+from crewai.utilities.formatter import aggregate_raw_outputs_from_tasks
 from knowledge_cache import cache_key
 from retry_utils import (
     retry_with_backoff,
@@ -220,8 +221,13 @@ class ApoemaFlow(Flow):
             )
             result = task2.output
         else:
+            # Crew._get_context() is what normally resolves task.context into a
+            # string, but execute_sync() (used by this Flow) does not run inside
+            # a Crew — it passes context=None, so task 2 never saw task 1's
+            # output and hallucinated. Replicate the aggregation here.
+            context = aggregate_raw_outputs_from_tasks(task2.context)
             result = retry_with_backoff(
-                task2.execute_sync,
+                lambda: task2.execute_sync(context=context),
                 label="task_2_summarization",
             )
             save_task_checkpoint(
@@ -280,8 +286,9 @@ class ApoemaFlow(Flow):
                 result = task.output
             else:
                 print(f"  ├─ Executing Task {idx}...")
+                context = aggregate_raw_outputs_from_tasks(task.context)
                 result = retry_with_backoff(
-                    task.execute_sync,
+                    lambda: task.execute_sync(context=context),
                     label=task_name,
                 )
                 save_task_checkpoint(
