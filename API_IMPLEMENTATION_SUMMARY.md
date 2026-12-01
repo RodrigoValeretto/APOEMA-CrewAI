@@ -312,6 +312,16 @@ Cliente faz polling:
     terminal que o gate ignora e o run actor derruba) e purga as filas. Usar
     quando um backlog foi enfileirado por engano e não deve ser processado.
 
+### Assessment task cache (invalidação)
+- **DELETE /api/assessment-task-cache/{converted_form_id}?model=**
+  - Invalida o cache das tasks 1-2 de uma ficha convertida (branch
+    `fix-flow-task-context`, V13). `model` opcional escopa a um modelo; omitido,
+    apaga todos os modelos da ficha. Response: `{converted_form_id, model, deleted}`.
+  - O cache reusa o par task1+task2 entre análises que compartilham a mesma ficha
+    (um relatório de ~50 gráficos paga a extração+sumarização uma vez só); usar
+    este endpoint após re-extrair a ficha (fix de prompt, rename de corpus,
+    re-conversão) para forçar re-computação.
+
 ### File Management
 - **POST /api/files/assessment**
 - **POST /api/files/pdf**
@@ -409,15 +419,20 @@ CREATE TABLE analysis_files (
 > deixou de ter `analysis_id`), **V4** (dedup por URL), **V5** (`analysis.model`),
 > **V6** (`analysis.important_programs` TEXT[]), **V7** (corpora),
 > **V8** (`analysis.report_reference` VARCHAR(255) indexado — agrupa análises
-> num relatório, feature report-reference) e **V9**
+> num relatório, feature report-reference), **V9**
 > (`corpus_documents.drive_file_id` VARCHAR(255) com índice UNIQUE parcial —
-> identidade externa do documento no Drive, base da ingestão idempotente).
+> identidade externa do documento no Drive, base da ingestão idempotente),
+> **V10** (`analysis_results.result_json` JSONB + `result` nullable — objeto JSON
+> armazenado parseado), **V11** (`analysis.corpus_id` renomeada de `informativo_id`),
+> **V12** (rename `informativos`→`corpora`, `informativo_documents`→`corpus_documents`,
+> colunas/kind/file_type EN) e **V13** (`assessment_task_cache` — cache das tasks 1-2,
+> branch `fix-flow-task-context`).
 
 ### Tabelas V7: corpora + corpus_documents (conversão de documentos)
 ```sql
 CREATE TABLE corpora (
     id SERIAL PRIMARY KEY,
-    nome VARCHAR(255) NOT NULL,
+    name VARCHAR(255) NOT NULL,
     slug VARCHAR(255) NOT NULL UNIQUE,      -- ex.: ciencia_da_computacao
     quadrennium VARCHAR(32),                 -- ex.: 2025-2028
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -425,7 +440,7 @@ CREATE TABLE corpora (
 CREATE TABLE corpus_documents (
     id SERIAL PRIMARY KEY,
     corpus_id INTEGER NOT NULL REFERENCES corpora(id) ON DELETE CASCADE,
-    kind VARCHAR(32) NOT NULL,              -- ficha | anexo | adendo
+    kind VARCHAR(32) NOT NULL,              -- form | attachment | addendum
     status VARCHAR(32) NOT NULL DEFAULT 'pending', -- pending|processing|completed|failed
     original_file_id INTEGER REFERENCES analysis_files(id),
     converted_file_id INTEGER REFERENCES analysis_files(id),  -- JSON convertido
@@ -435,7 +450,19 @@ CREATE TABLE corpus_documents (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 -- V7 também adiciona: ALTER TABLE analysis ADD COLUMN corpus_id INTEGER REFERENCES corpora(id);
---   (originalmente corpus_id; renomeada para corpus_id na V11)
+--   (renomeada de informativo_id na V11)
+
+-- V13 (branch fix-flow-task-context): cache das tasks 1-2 por ficha convertida
+CREATE TABLE assessment_task_cache (
+    id SERIAL PRIMARY KEY,
+    converted_form_id INTEGER NOT NULL REFERENCES analysis_files(id) ON DELETE CASCADE,
+    model VARCHAR(50) NOT NULL DEFAULT '',
+    task_1_result TEXT NOT NULL,
+    task_2_result TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (converted_form_id, model)
+);
 ```
 
 ---
