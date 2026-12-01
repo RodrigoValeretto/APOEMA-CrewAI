@@ -31,11 +31,12 @@ def test_get_embedder_is_ollama():
     from apoema_agent import get_embedder
 
     embedder = get_embedder()
-    assert embedder["provider"] == "ollama"
-    assert embedder["config"]["model_name"] == "nomic-embed-text"
-    # chromadb's OllamaEmbeddingFunction defaults to 60s, which a queued embed
-    # outlives while ollama is still generating → "timed out in upsert".
-    assert embedder["config"]["timeout"] > 60
+    assert embedder.model_name == "nomic-embed-text"
+    assert embedder.url.endswith("/api/embeddings")
+    # The provider instance must carry the raised timeout so OllamaEmbeddingFunction
+    # does not fall back to chromadb's 60s default (which a queued embed outlives
+    # while ollama is still generating → "timed out in upsert").
+    assert embedder.timeout > 60
 
 
 def test_index_with_retry_degrades_instead_of_failing(monkeypatch):

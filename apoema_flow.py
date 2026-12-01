@@ -98,6 +98,42 @@ class ApoemaFlow(Flow):
 
         self.state["workflow_type"] = "pdf" if has_pdf else ("png_csv" if has_png_csv else "basic")
 
+        # Resume support: a checkpoint for this prefix (same inputs) means a
+        # previous run crashed mid-pipeline; completed tasks are restored from
+        # it instead of being re-executed (and re-billed).
+        checkpoint = {} if fresh else load_checkpoint(output_prefix)
+        if checkpoint and not checkpoint_matches_inputs(
+            checkpoint, assessment_file, png_path, csv_path
+        ):
+            print("ℹ️  Input files changed since the last run — ignoring checkpoint.")
+            checkpoint = {}
+        self.state["checkpoint"] = checkpoint
+
+        # Assessment task cache: tasks 1-2 depend only on the assessment, so
+        # analyses that share the same converted form (corpus) reuse the pair.
+        # Looked up HERE (before agents/Knowledge are built) so a hit skips the
+        # expensive Knowledge indexing entirely — the Knowledge base only feeds
+        # task 1 (data_reader), which never runs on a hit. The pair is written
+        # into this run's checkpoint in run_data_analysis so the normal resume
+        # paths restore it.
+        cached_assessment = None
+        if (
+            not fresh
+            and converted_form_id
+            and "task_1_data_analysis" not in completed_tasks(checkpoint)
+            and "task_2_summarization" not in completed_tasks(checkpoint)
+        ):
+            cached = get_assessment_task_cache(converted_form_id, model)
+            if cached and cached.get("task_1_result") and cached.get("task_2_result"):
+                cached_assessment = cached
+                logger.info(
+                    "[Analysis %s] Reusing cached assessment tasks (form %s, model %s)",
+                    analysis_id,
+                    converted_form_id,
+                    model,
+                )
+        self.state["cached_assessment"] = cached_assessment
+
         # Initialize agents for use in setup_inputs
         llm = get_llm(model=model)
         # Feed the assessment file via CrewAI's native Knowledge feature: it
@@ -106,14 +142,17 @@ class ApoemaFlow(Flow):
         # "knowledge/" to string paths, so pass a Path object for absolute paths.
         # Extra converted documents (attachments/addenda of a corpus) are added
         # as further Knowledge sources so retrieval covers the whole corpus.
+        # On a cache hit the Knowledge base is unnecessary (task 1 never runs),
+        # so it is skipped to avoid the embed + its slow model-swap timeout.
         knowledge_sources = None
-        if os.path.exists(assessment_file):
-            knowledge_sources = [JSONKnowledgeSource(file_paths=[Path(assessment_file)])]
-        for extra_file in self.state["knowledge_files"]:
-            if extra_file and os.path.exists(extra_file):
-                if knowledge_sources is None:
-                    knowledge_sources = []
-                knowledge_sources.append(JSONKnowledgeSource(file_paths=[Path(extra_file)]))
+        if cached_assessment is None:
+            if os.path.exists(assessment_file):
+                knowledge_sources = [JSONKnowledgeSource(file_paths=[Path(assessment_file)])]
+            for extra_file in self.state["knowledge_files"]:
+                if extra_file and os.path.exists(extra_file):
+                    if knowledge_sources is None:
+                        knowledge_sources = []
+                    knowledge_sources.append(JSONKnowledgeSource(file_paths=[Path(extra_file)]))
         agents = create_agents(
             llm,
             knowledge_sources=knowledge_sources,
@@ -185,46 +224,29 @@ class ApoemaFlow(Flow):
         task1 = tasks[0]
         task2 = tasks[1]
 
-        # Assessment task cache: tasks 1-2 depend only on the assessment, so
-        # analyses that share the same converted form (corpus) reuse the pair
-        # instead of re-running the expensive extraction+summarization for every
-        # chart of a report. Keyed by (converted_form_id, model) in the DB.
-        # A hit writes BOTH into this run's checkpoint so the normal resume
-        # paths below (and run_summarization) restore them without re-executing.
-        if (
-            not self.state["fresh"]
-            and self.state["converted_form_id"]
-            and "task_1_data_analysis" not in completed_tasks(self.state["checkpoint"])
-            and "task_2_summarization" not in completed_tasks(self.state["checkpoint"])
-        ):
-            cached = get_assessment_task_cache(
-                self.state["converted_form_id"], self.state["model"]
+        # On a cache hit (resolved in __init__ before Knowledge indexing), write
+        # the pair into this run's checkpoint so the normal resume paths below
+        # (and run_summarization) restore them without re-executing.
+        if self.state["cached_assessment"]:
+            cached = self.state["cached_assessment"]
+            save_task_checkpoint(
+                self.state["output_prefix"],
+                "task_1_data_analysis",
+                cached["task_1_result"],
+                self.state["assessment_file"],
+                self.state["png_path"],
+                self.state["csv_path"],
             )
-            if cached and cached.get("task_1_result") and cached.get("task_2_result"):
-                logger.info(
-                    "[Analysis %s] Reusing cached assessment tasks (form %s, model %s)",
-                    self.state["analysis_id"],
-                    self.state["converted_form_id"],
-                    self.state["model"],
-                )
-                save_task_checkpoint(
-                    self.state["output_prefix"],
-                    "task_1_data_analysis",
-                    cached["task_1_result"],
-                    self.state["assessment_file"],
-                    self.state["png_path"],
-                    self.state["csv_path"],
-                )
-                save_task_checkpoint(
-                    self.state["output_prefix"],
-                    "task_2_summarization",
-                    cached["task_2_result"],
-                    self.state["assessment_file"],
-                    self.state["png_path"],
-                    self.state["csv_path"],
-                )
-                self.state["checkpoint"] = load_checkpoint(self.state["output_prefix"])
-                print("↩️  Reusing cached assessment tasks (1 & 2)")
+            save_task_checkpoint(
+                self.state["output_prefix"],
+                "task_2_summarization",
+                cached["task_2_result"],
+                self.state["assessment_file"],
+                self.state["png_path"],
+                self.state["csv_path"],
+            )
+            self.state["checkpoint"] = load_checkpoint(self.state["output_prefix"])
+            print("↩️  Reusing cached assessment tasks (1 & 2)")
 
         if "task_1_data_analysis" in completed_tasks(self.state["checkpoint"]):
             print("↩️  Resuming: task 1 already completed — restoring from checkpoint")
