@@ -1,6 +1,12 @@
 description: |
   Realize uma análise técnica e estrutural da ficha de avaliação da CAPES. O conteúdo relevante da ficha é fornecido como contexto adicional ("Additional Information") nesta tarefa.
 
+  METADADOS FORNECIDOS (use-os como fonte de verdade — não os deduza do texto):
+  - Área de avaliação: {area_conhecimento}
+  - Quadriênio: {quadrienio}
+
+  Se qualquer um dos metadados acima estiver vazio, deduza-o da ficha; caso contrário, preencha os campos correspondentes EXATAMENTE com o valor fornecido.
+
   Você deve identificar e mapear obrigatoriamente:
 
   1. **Metadados da Ficha:** Área de avaliação (ex: Ciência da Computação), Quadriênio e data de publicação.

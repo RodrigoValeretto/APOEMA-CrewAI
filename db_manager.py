@@ -12,6 +12,9 @@ from api.database import (
     claim_analysis_for_processing as db_claim_analysis_for_processing,
     save_analysis_result as db_save_analysis_result,
     get_analysis_results as db_get_analysis_results,
+    get_assessment_task_cache as db_get_assessment_task_cache,
+    save_assessment_task_cache as db_save_assessment_task_cache,
+    delete_assessment_task_cache as db_delete_assessment_task_cache,
     delete_analysis as db_delete_analysis,
     create_analysis_file as db_create_analysis_file,
     get_analysis_file as db_get_analysis_file,
@@ -182,6 +185,30 @@ def get_analysis_results(
 ) -> List[Dict[str, Any]]:
     """Get all results for an analysis"""
     return get_db_manager().get_results(analysis_id, task_name)
+
+
+def get_assessment_task_cache(
+    converted_form_id: int, model: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Return the cached task-1/task-2 results for a converted form (or None)."""
+    return db_get_assessment_task_cache(converted_form_id, model)
+
+
+def save_assessment_task_cache(
+    converted_form_id: int,
+    task_1_result: str,
+    task_2_result: str,
+    model: Optional[str] = None,
+) -> int:
+    """Upsert the cached task-1/task-2 results for a converted form."""
+    return db_save_assessment_task_cache(converted_form_id, task_1_result, task_2_result, model)
+
+
+def delete_assessment_task_cache(
+    converted_form_id: int, model: Optional[str] = None
+) -> int:
+    """Delete the cached task-1/task-2 pair for a converted form (and model)."""
+    return db_delete_assessment_task_cache(converted_form_id, model)
 
 
 def get_analysis_files(analysis_id: int) -> List[Dict[str, Any]]:

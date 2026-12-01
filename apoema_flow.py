@@ -1,3 +1,4 @@
+import logging
 import os
 from pathlib import Path
 from typing import Literal
@@ -13,7 +14,9 @@ from apoema_agent import (
     create_tasks,
 )
 from crewai.knowledge.source.json_knowledge_source import JSONKnowledgeSource
+from crewai.utilities.formatter import aggregate_raw_outputs_from_tasks
 from knowledge_cache import cache_key
+from db_manager import get_assessment_task_cache, save_assessment_task_cache
 from retry_utils import (
     retry_with_backoff,
     load_checkpoint,
@@ -33,6 +36,9 @@ def _restore_task_output(task, key: str, raw: str) -> TaskOutput:
         raw=raw,
         agent=task.agent.role,
     )
+
+
+logger = logging.getLogger(__name__)
 
 
 class ApoemaFlow(Flow):
@@ -60,6 +66,9 @@ class ApoemaFlow(Flow):
         on_task_complete=None,
         fresh=False,
         knowledge_files=None,
+        converted_form_id=None,
+        corpus_name=None,
+        quadrennium=None,
     ):
         super().__init__()
 
@@ -74,6 +83,9 @@ class ApoemaFlow(Flow):
         self.state["analysis_id"] = analysis_id
         self.state["fresh"] = fresh
         self.state["knowledge_files"] = knowledge_files or []
+        self.state["converted_form_id"] = converted_form_id
+        self.state["corpus_name"] = corpus_name
+        self.state["quadrennium"] = quadrennium
 
         # Store callback function
         self.on_task_complete = on_task_complete
@@ -86,6 +98,42 @@ class ApoemaFlow(Flow):
 
         self.state["workflow_type"] = "pdf" if has_pdf else ("png_csv" if has_png_csv else "basic")
 
+        # Resume support: a checkpoint for this prefix (same inputs) means a
+        # previous run crashed mid-pipeline; completed tasks are restored from
+        # it instead of being re-executed (and re-billed).
+        checkpoint = {} if fresh else load_checkpoint(output_prefix)
+        if checkpoint and not checkpoint_matches_inputs(
+            checkpoint, assessment_file, png_path, csv_path
+        ):
+            print("ℹ️  Input files changed since the last run — ignoring checkpoint.")
+            checkpoint = {}
+        self.state["checkpoint"] = checkpoint
+
+        # Assessment task cache: tasks 1-2 depend only on the assessment, so
+        # analyses that share the same converted form (corpus) reuse the pair.
+        # Looked up HERE (before agents/Knowledge are built) so a hit skips the
+        # expensive Knowledge indexing entirely — the Knowledge base only feeds
+        # task 1 (data_reader), which never runs on a hit. The pair is written
+        # into this run's checkpoint in run_data_analysis so the normal resume
+        # paths restore it.
+        cached_assessment = None
+        if (
+            not fresh
+            and converted_form_id
+            and "task_1_data_analysis" not in completed_tasks(checkpoint)
+            and "task_2_summarization" not in completed_tasks(checkpoint)
+        ):
+            cached = get_assessment_task_cache(converted_form_id, model)
+            if cached and cached.get("task_1_result") and cached.get("task_2_result"):
+                cached_assessment = cached
+                logger.info(
+                    "[Analysis %s] Reusing cached assessment tasks (form %s, model %s)",
+                    analysis_id,
+                    converted_form_id,
+                    model,
+                )
+        self.state["cached_assessment"] = cached_assessment
+
         # Initialize agents for use in setup_inputs
         llm = get_llm(model=model)
         # Feed the assessment file via CrewAI's native Knowledge feature: it
@@ -94,14 +142,17 @@ class ApoemaFlow(Flow):
         # "knowledge/" to string paths, so pass a Path object for absolute paths.
         # Extra converted documents (attachments/addenda of a corpus) are added
         # as further Knowledge sources so retrieval covers the whole corpus.
+        # On a cache hit the Knowledge base is unnecessary (task 1 never runs),
+        # so it is skipped to avoid the embed + its slow model-swap timeout.
         knowledge_sources = None
-        if os.path.exists(assessment_file):
-            knowledge_sources = [JSONKnowledgeSource(file_paths=[Path(assessment_file)])]
-        for extra_file in self.state["knowledge_files"]:
-            if extra_file and os.path.exists(extra_file):
-                if knowledge_sources is None:
-                    knowledge_sources = []
-                knowledge_sources.append(JSONKnowledgeSource(file_paths=[Path(extra_file)]))
+        if cached_assessment is None:
+            if os.path.exists(assessment_file):
+                knowledge_sources = [JSONKnowledgeSource(file_paths=[Path(assessment_file)])]
+            for extra_file in self.state["knowledge_files"]:
+                if extra_file and os.path.exists(extra_file):
+                    if knowledge_sources is None:
+                        knowledge_sources = []
+                    knowledge_sources.append(JSONKnowledgeSource(file_paths=[Path(extra_file)]))
         agents = create_agents(
             llm,
             knowledge_sources=knowledge_sources,
@@ -140,6 +191,8 @@ class ApoemaFlow(Flow):
             input_files=input_files,
             image_description=image_description,
             important_programs=important_programs,
+            corpus_name=corpus_name,
+            quadrennium=quadrennium,
         )
         self.state["tasks"] = tasks
         self.state["llm"] = llm
@@ -169,6 +222,31 @@ class ApoemaFlow(Flow):
 
         tasks = self.state["tasks"]
         task1 = tasks[0]
+        task2 = tasks[1]
+
+        # On a cache hit (resolved in __init__ before Knowledge indexing), write
+        # the pair into this run's checkpoint so the normal resume paths below
+        # (and run_summarization) restore them without re-executing.
+        if self.state["cached_assessment"]:
+            cached = self.state["cached_assessment"]
+            save_task_checkpoint(
+                self.state["output_prefix"],
+                "task_1_data_analysis",
+                cached["task_1_result"],
+                self.state["assessment_file"],
+                self.state["png_path"],
+                self.state["csv_path"],
+            )
+            save_task_checkpoint(
+                self.state["output_prefix"],
+                "task_2_summarization",
+                cached["task_2_result"],
+                self.state["assessment_file"],
+                self.state["png_path"],
+                self.state["csv_path"],
+            )
+            self.state["checkpoint"] = load_checkpoint(self.state["output_prefix"])
+            print("↩️  Reusing cached assessment tasks (1 & 2)")
 
         if "task_1_data_analysis" in completed_tasks(self.state["checkpoint"]):
             print("↩️  Resuming: task 1 already completed — restoring from checkpoint")
@@ -220,8 +298,13 @@ class ApoemaFlow(Flow):
             )
             result = task2.output
         else:
+            # Crew._get_context() is what normally resolves task.context into a
+            # string, but execute_sync() (used by this Flow) does not run inside
+            # a Crew — it passes context=None, so task 2 never saw task 1's
+            # output and hallucinated. Replicate the aggregation here.
+            context = aggregate_raw_outputs_from_tasks(task2.context)
             result = retry_with_backoff(
-                task2.execute_sync,
+                lambda: task2.execute_sync(context=context),
                 label="task_2_summarization",
             )
             save_task_checkpoint(
@@ -238,6 +321,35 @@ class ApoemaFlow(Flow):
         # Call callback if provided
         if self.on_task_complete:
             self.on_task_complete("task_2_summarization", str(result))
+
+        # Write-through the assessment-task cache: once tasks 1 & 2 both exist
+        # for this converted form, persist the pair so every later analysis that
+        # shares the form reuses it. A cached hit earlier already wrote both to
+        # the checkpoint and returned before this point; this runs only when the
+        # pair was actually (re-)computed or restored from a per-run checkpoint.
+        if (
+            self.state["converted_form_id"]
+            and self.state["data_analysis_result"] is not None
+        ):
+            try:
+                save_assessment_task_cache(
+                    self.state["converted_form_id"],
+                    self.state["data_analysis_result"].raw,
+                    result.raw,
+                    model=self.state["model"],
+                )
+                logger.info(
+                    "[Analysis %s] Cached assessment tasks for form %s (model %s)",
+                    self.state["analysis_id"],
+                    self.state["converted_form_id"],
+                    self.state["model"],
+                )
+            except Exception as e:  # cache is an optimization — never fail the run
+                logger.warning(
+                    "[Analysis %s] Failed to cache assessment tasks: %s",
+                    self.state["analysis_id"],
+                    e,
+                )
 
         return result
 
@@ -280,8 +392,9 @@ class ApoemaFlow(Flow):
                 result = task.output
             else:
                 print(f"  ├─ Executing Task {idx}...")
+                context = aggregate_raw_outputs_from_tasks(task.context)
                 result = retry_with_backoff(
-                    task.execute_sync,
+                    lambda: task.execute_sync(context=context),
                     label=task_name,
                 )
                 save_task_checkpoint(
@@ -415,6 +528,9 @@ def run_apoema_flow(
     on_task_complete=None,
     fresh=False,
     knowledge_files=None,
+    converted_form_id=None,
+    corpus_name=None,
+    quadrennium=None,
 ):
     """
     Execute the APOEMA assessment analysis pipeline using Flow.
@@ -431,6 +547,10 @@ def run_apoema_flow(
         analysis_id: Optional ID of analysis for tracking
         on_task_complete: Optional callback function(task_name, result) for each completed task
         fresh: If True, ignore any checkpoint for this prefix and re-run all tasks
+        knowledge_files: Extra converted attachments/addenda fed as Knowledge sources
+        converted_form_id: analysis_files.id of the converted form (cache key for tasks 1-2)
+        corpus_name: CAPES area name (source of truth for task 1's area field)
+        quadrennium: CAPES quadrennium label (source of truth for task 1's quadrienio)
 
     Returns:
         result: The result from flow.kickoff()
@@ -447,6 +567,9 @@ def run_apoema_flow(
         on_task_complete=on_task_complete,
         fresh=fresh,
         knowledge_files=knowledge_files,
+        converted_form_id=converted_form_id,
+        corpus_name=corpus_name,
+        quadrennium=quadrennium,
     )
 
     flow.plot()

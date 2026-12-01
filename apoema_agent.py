@@ -90,31 +90,33 @@ def get_embedding_model() -> str:
 
 
 def get_embedder():
-    """Return CrewAI's Ollama embedder config for the native Knowledge feature.
+    """Return an Ollama embedder provider instance for the Knowledge feature.
 
-    CrewAI's `Knowledge` system chunks + embeds sources and injects the top
-    relevant chunks into the task prompt automatically — no tool-calling. This
-    is the reliable alternative to the removed pgvector RAG tool, whose native
-    tool-calling does not execute under CrewAI's ollama provider.
+    Returns an ``OllamaProvider`` INSTANCE (not the dict spec). The dict form
+    passes through ``Knowledge.embedder``'s ``OllamaProviderSpec`` TypedDict,
+    which only declares ``url``/``model_name`` — an extra ``timeout`` key is
+    silently dropped by Pydantic, so ``OllamaEmbeddingFunction`` fell back to
+    its 60s client timeout and indexing failed with "timed out in upsert" the
+    moment the embed waited behind a generation or model swap. Instantiating
+    ``OllamaProvider(url, model_name, timeout=...)`` (its ``extra="allow"``
+    keeps the field) and returning the instance makes ``build_embedder`` pass
+    ``timeout`` straight into the embedding function.
     """
     ollama_host = os.getenv(
         "OLLAMA_HOST", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     )
-    return {
-        "provider": "ollama",
-        "config": {
-            "url": f"{ollama_host}/api/embeddings",
-            "model_name": get_embedding_model(),
-            # chromadb's OllamaEmbeddingFunction defaults to a 60s client
-            # timeout, and CrewAI forwards extra config keys straight to it.
-            # Indexing embeds the assessment while the same ollama is busy
-            # generating a task (or swapping models, which
-            # OLLAMA_MAX_LOADED_MODELS=1 forces), so a queued embed easily
-            # outlives 60s and kills the analysis with "timed out in upsert"
-            # (2026-09-11, analysis 116). 900s covers a full slow generation.
-            "timeout": int(os.getenv("OLLAMA_EMBED_TIMEOUT", "900")),
-        },
-    }
+    from crewai.rag.embeddings.providers.ollama.ollama_provider import OllamaProvider
+
+    return OllamaProvider(
+        url=f"{ollama_host}/api/embeddings",
+        model_name=get_embedding_model(),
+        # chromadb's OllamaEmbeddingFunction defaults to a 60s client timeout.
+        # Indexing embeds the assessment while the same ollama is busy
+        # generating a task (or swapping models, which OLLAMA_MAX_LOADED_MODELS=1
+        # forces), so a queued embed easily outlives 60s. 900s covers a full
+        # slow generation.
+        timeout=int(os.getenv("OLLAMA_EMBED_TIMEOUT", "900")),
+    )
 
 
 def _index_with_retry(index_fn, label: str) -> bool:
@@ -256,12 +258,17 @@ def create_agents(llm, knowledge_sources=None, knowledge_collection=None):
     )
 
 
-def create_tasks(output_prefix, agents, input_files, image_description="", important_programs=None):
+def create_tasks(output_prefix, agents, input_files, image_description="", important_programs=None, corpus_name=None, quadrennium=None):
     """Create and return all tasks with their required input files.
 
     `image_description` is a pre-computed visual description of the plot image,
     used only as the Ollama fallback (injected into task 7's prompt); hosted
     models receive the image natively via `input_files`.
+
+    `corpus_name` / `quadrennium` are the deterministic CAPES area name and
+    quadrennium from the corpus (DB), injected into task 1's prompt as the
+    source of truth for `area_conhecimento`/`quadrienio` — the small local
+    models hallucinate the area when they must deduce it from OCR'd text.
 
     Only task 7's prompt contains a {plot_data} placeholder; the CSV text is
     interpolated here because text-only fallback models (ollama) receive no
@@ -312,8 +319,11 @@ def create_tasks(output_prefix, agents, input_files, image_description="", impor
 
     # Task 1: Data Analysis
     task1_config = load_task_prompt("task1_analyze")
+    task1_desc = task1_config["description"].replace(
+        "{area_conhecimento}", corpus_name or ""
+    ).replace("{quadrienio}", quadrennium or "")
     task1 = Task(
-        description=task1_config["description"],
+        description=task1_desc,
         agent=data_reader,
         expected_output=task1_config["expected_output"],
         input_files={"assessment_data": input_files.get("assessment_data")},

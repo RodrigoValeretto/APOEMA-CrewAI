@@ -37,6 +37,8 @@ from db_manager import (
     claim_analysis_processing_slot,
     get_analysis,
 )
+from api import database
+from api.constants import DocumentKind
 from api.exceptions import AnalysisNotFound
 from config import get_config
 
@@ -333,6 +335,34 @@ def run_analysis_flow_with_tracking(
 
         logger.info(f"[Analysis {analysis_id}] Status updated to 'processing'")
 
+        # Resolve the assessment-task-cache key + deterministic task-1 metadata
+        # from the corpus the analysis was created from. This lives here (not in
+        # the enqueue path) because `row` is the single authoritative record:
+        # every call site that spawns this actor (API, retry, report ingest)
+        # already stores corpus_id on the analysis row, so resolving here means
+        # there is exactly ONE place to keep in sync.
+        converted_form_id = None
+        corpus_name = None
+        quadrennium = None
+        corpus_id = row.get("corpus_id")
+        if corpus_id:
+            try:
+                corpus = database.get_corpus(corpus_id)
+                corpus_name = corpus.get("name")
+                quadrennium = corpus.get("quadrennium")
+                forms = database.get_completed_documents_by_kinds(
+                    corpus_id, [DocumentKind.FORM.value]
+                )
+                if forms:
+                    converted_form_id = forms[-1].get("converted_file_id")
+            except Exception as e:
+                logger.warning(
+                    "[Analysis %s] Could not resolve corpus metadata (cache+area "
+                    "propagation disabled): %s",
+                    analysis_id,
+                    e,
+                )
+
         # Create callback that saves results to database
         def on_task_complete(task_name: str, result: str):
             """Callback called when each task completes"""
@@ -360,6 +390,9 @@ def run_analysis_flow_with_tracking(
             analysis_id=analysis_id,
             on_task_complete=on_task_complete,
             knowledge_files=knowledge_files,
+            converted_form_id=converted_form_id,
+            corpus_name=corpus_name,
+            quadrennium=quadrennium,
         )
         logger.info(f"[Analysis {analysis_id}] CrewAI flow completed successfully")
 
